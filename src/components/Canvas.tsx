@@ -41,6 +41,24 @@ export function Canvas() {
     removeLinkById,
   } = useLab.getState();
 
+  const protoOn = project.coordinator.enabled;
+  const tree = protoOn ? project.coordinator.active : null;
+
+  /** 判断一条链路当前在数据树上的状态：tree / blocked / host */
+  const linkTreeState = (l: (typeof project.links)[number]): 'tree' | 'blocked' | 'host' | 'down' => {
+    if (!l.connected) return 'down';
+    const da = project.devices.find((d) => d.id === l.a.deviceId);
+    const db = project.devices.find((d) => d.id === l.b.deviceId);
+    if (!da || !db || da.kind !== 'switch' || db.kind !== 'switch') return 'host';
+    if (!tree) return 'blocked';
+    const isEdge = tree.edges.some(
+      (e) =>
+        (e.childId === da.id && e.childPort === l.a.port && e.parentId === db.id && e.parentPort === l.b.port) ||
+        (e.childId === db.id && e.childPort === l.b.port && e.parentId === da.id && e.parentPort === l.a.port),
+    );
+    return isEdge ? 'tree' : 'blocked';
+  };
+
   const toSvgPoint = (e: React.PointerEvent): Point => {
     const svg = svgRef.current!;
     const pt = svg.createSVGPoint();
@@ -130,6 +148,8 @@ export function Canvas() {
         const a = getPortPos(da, l.a.port);
         const b = getPortPos(db, l.b.port);
         const selected = selection?.type === 'link' && selection.id === l.id;
+        const ts = linkTreeState(l);
+        const treeCls = protoOn ? ` link-tree-${ts}` : '';
         return (
           <g key={l.id} className="link-group">
             <line
@@ -137,7 +157,7 @@ export function Canvas() {
               y1={a.y}
               x2={b.x}
               y2={b.y}
-              className={`link ${l.connected ? '' : 'link-down'} ${selected ? 'link-selected' : ''}`}
+              className={`link ${l.connected ? '' : 'link-down'} ${selected ? 'link-selected' : ''}${treeCls}`}
               onPointerDown={(e) => onLinkClick(e, l.id)}
             />
             <text
@@ -146,11 +166,36 @@ export function Canvas() {
               className="link-label"
               onPointerDown={(e) => onLinkClick(e, l.id)}
             >
-              {l.rateBytesPerMs}B/ms · {l.propagationMs}ms{l.connected ? '' : ' · 已断开'}
+              {l.rateBytesPerMs}B/ms · {l.propagationMs}ms · 成本 {l.cost}
+              {protoOn && ts === 'tree' ? ' · 树边' : ''}
+              {protoOn && ts === 'blocked' ? ' · 阻塞' : ''}
+              {l.connected ? '' : ' · 已断开'}
             </text>
           </g>
         );
       })}
+
+      {/* 在途控制消息（不占用户缓冲，按链路传播延迟移动） */}
+      {protoOn &&
+        project.ctrlInFlight.map((m) => {
+          const fromDev = project.devices.find((d) => d.id === m.from.deviceId);
+          const toDev = project.devices.find((d) => d.id === m.to.deviceId);
+          if (!fromDev || !toDev) return null;
+          const a = m.from.deviceId === '__coordinator' ? null : getPortPos(fromDev, m.from.port);
+          const b = m.to.deviceId === '__coordinator' ? null : getPortPos(toDev, m.to.port);
+          // 协调器消息无物理位置：在途经设备上方画一个向上的小标记
+          const pos = a && b
+            ? lerp(a, b, packetProgress(m.sentAt, m.arriveAt, project.now))
+            : a ?? b!;
+          return (
+            <g key={`ctrl-${m.id}`} className="ctrl-msg">
+              <rect x={pos.x - 5} y={pos.y - 5} width={10} height={10} rx={2} />
+              <text x={pos.x} y={pos.y - 9} className="ctrl-msg-label">
+                {m.kind === 'advertisement' ? 'ADV' : m.kind === 'tree-proposal' ? 'TREE' : m.kind === 'topology-report' ? 'RPT' : m.kind === 'proposal-ack' ? 'ACK' : 'REQ'}
+              </text>
+            </g>
+          );
+        })}
 
       {/* 连线拖拽辅助线 */}
       {linkStart && cursor && (() => {
@@ -212,7 +257,7 @@ export function Canvas() {
             ) : (
               <>
                 <text x={d.x + w / 2} y={d.y + 36} className="device-sub">
-                  交换机 · {d.queueModel === 'shared' ? '共享FIFO' : '每出口FIFO'}
+                  桥 #{d.bridgeId} · {d.queueModel === 'shared' ? '共享FIFO' : '每出口FIFO'}
                 </text>
                 <text x={d.x + w / 2} y={d.y + 52} className="device-sub">
                   缓冲 {project.switchRuntime[d.id]?.bufferUsed ?? 0}/{d.bufferCapacity} · 老化 {d.agingMs}ms

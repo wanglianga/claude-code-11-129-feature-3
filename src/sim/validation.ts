@@ -56,6 +56,11 @@ export function validateLinkParams(rate: number, prop: number): string | null {
   return null;
 }
 
+export function validateCost(cost: number): string | null {
+  if (!Number.isInteger(cost) || cost <= 0) return '链路成本必须为正整数';
+  return null;
+}
+
 /** 序列化占用的整数毫秒：ceil(载荷字节数 / 每毫秒速率) */
 export function serializationMs(payloadBytes: number, rateBytesPerMs: number): number {
   return Math.ceil(payloadBytes / rateBytesPerMs);
@@ -65,6 +70,7 @@ export function serializationMs(payloadBytes: number, rateBytesPerMs: number): n
 export function validateTopology(devices: DeviceConfig[], links: LinkConfig[]): string | null {
   const ids = new Set<string>();
   const macs = new Set<MacAddress>();
+  const bridgeIds = new Set<number>();
   for (const d of devices) {
     if (ids.has(d.id)) return `设备 id 重复：${d.id}`;
     ids.add(d.id);
@@ -74,6 +80,9 @@ export function validateTopology(devices: DeviceConfig[], links: LinkConfig[]): 
       if (macs.has(mac.mac)) return `MAC 地址重复：${mac.mac}`;
       macs.add(mac.mac);
     } else {
+      if (!Number.isInteger(d.bridgeId) || d.bridgeId <= 0) return `交换机 ${d.name} 的桥编号必须为正整数`;
+      if (bridgeIds.has(d.bridgeId)) return `桥编号重复：${d.bridgeId}（每台交换机必须唯一可排序）`;
+      bridgeIds.add(d.bridgeId);
       if (!Number.isInteger(d.portCount) || d.portCount <= 0) return `交换机 ${d.name} 端口数必须为正整数`;
       if (!Number.isInteger(d.bufferCapacity) || d.bufferCapacity <= 0)
         return `交换机 ${d.name} 缓冲容量必须为正整数`;
@@ -96,6 +105,8 @@ export function validateTopology(devices: DeviceConfig[], links: LinkConfig[]): 
     occupied.add(kb);
     const err = validateLinkParams(l.rateBytesPerMs, l.propagationMs);
     if (err) return `链路 ${l.id}：${err}`;
+    const costErr = validateCost(l.cost);
+    if (costErr) return `链路 ${l.id}：${costErr}`;
   }
   return null;
 }

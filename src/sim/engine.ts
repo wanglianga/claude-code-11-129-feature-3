@@ -12,6 +12,7 @@ import {
   SwitchRuntime,
 } from './types';
 import { isBroadcast, serializationMs, validateFrameInput } from './validation';
+import { ProtocolCore } from './protocol';
 
 /**
  * 二层转发离散事件模拟引擎。
@@ -27,7 +28,12 @@ import { isBroadcast, serializationMs, validateFrameInput } from './validation';
  *     洪泛副本在入队前原子计入总缓冲，装不下则整帧丢弃。
  */
 export class Engine {
-  constructor(public state: Project) {}
+  /** 无环转发教学协议控制面（未启用时所有方法都是安全空操作） */
+  readonly protocol: ProtocolCore;
+
+  constructor(public state: Project) {
+    this.protocol = new ProtocolCore(state, (kind, detail, extra) => this.log(kind, detail, extra));
+  }
 
   private deviceIndex(deviceId: string): number {
     const i = this.state.devices.findIndex((d) => d.id === deviceId);
@@ -86,10 +92,11 @@ export class Engine {
       if (rt.sharedQueue.length > 0 || rt.portQueues.some((q) => q.length > 0)) return false;
       if (rt.transmitting.some((t) => t !== null)) return false;
     }
+    if (this.protocol.busy) return false;
     return true;
   }
 
-  /** 下一个事件时刻：发送完成、在途到达、学习项老化三者取最早 */
+  /** 下一个事件时刻：发送完成、在途到达、学习项老化、控制消息/收敛轮次取最早 */
   nextEventTime(): number | null {
     let t: number | null = null;
     const consider = (x: number) => {
@@ -101,6 +108,8 @@ export class Engine {
       for (const e of rt.table) consider(e.learnedAt + sw.agingMs);
     }
     for (const f of this.state.inFlight) consider(f.arriveAt);
+    const pt = this.protocol.nextTime();
+    if (pt !== null) consider(pt);
     return t;
   }
 
@@ -117,8 +126,15 @@ export class Engine {
     if (!checked.ok) return { ok: false, error: checked.error };
     const link = this.linkOnPort(hostId, 0);
     if (!link) return { ok: false, error: '主机未接线或链路已断开，无法发送' };
+    if (this.protocol.enabled && this.protocol.paused) {
+      return { ok: false, error: `无环转发协议纪元 ${this.state.coordinator.epoch} 协调屏障未完成，数据转发暂停中，暂不能发送新数据` };
+    }
 
-    const frame: Frame = { frameNo: this.state.nextFrameNo++, ...checked.frame };
+    const frame: Frame = {
+      frameNo: this.state.nextFrameNo++,
+      ...checked.frame,
+      epoch: this.protocol.enabled ? this.state.coordinator.epoch : 0,
+    };
     const peer = this.peerOf(link, hostId, 0);
     const ser = serializationMs(frame.payloadBytes, link.rateBytesPerMs);
     const hostRt = this.state.hostRuntime[hostId];
@@ -190,6 +206,12 @@ export class Engine {
     } else {
       this.log('link-up', `链路 ${link.id} 已重新接通（此前在途/排队帧不复活）`);
     }
+    // 无环转发协议：交换机间链路的通断都视为拓扑变化，进入新纪元
+    const da = this.state.devices.find((d) => d.id === link.a.deviceId);
+    const db = this.state.devices.find((d) => d.id === link.b.deviceId);
+    if (da?.kind === 'switch' && db?.kind === 'switch') {
+      this.protocol.topologyChanged(`${connected ? '接通' : '断开'}链路 ${da.name}:${link.a.port} ⇄ ${db.name}:${link.b.port}`);
+    }
   }
 
   /** 推进一个事件时刻 */
@@ -227,6 +249,11 @@ export class Engine {
       }
     }
 
+    // 1c. 无环转发协议控制消息到达、收敛轮次与看门狗（与数据到达同刻时先处理控制面）
+    this.protocol.deliverDue(t);
+    this.protocol.tick(t);
+    this.protocol.watchdog(t);
+
     // 2. 到达：按 帧号 → 设备号 → 端口号 排序
     const arrivals = this.state.inFlight
       .filter((f) => f.arriveAt === t)
@@ -246,7 +273,7 @@ export class Engine {
   }
 
   /** 连续模拟直到网络无帧活动 */
-  runUntilIdle(maxTicks = 100000): LogEvent[] {
+  runUntilIdle(maxTicks = 1000000): LogEvent[] {
     const out: LogEvent[] = [];
     let guard = 0;
     while (!this.isIdle && guard++ < maxTicks) {
@@ -257,7 +284,7 @@ export class Engine {
   }
 
   /** 推进到不晚于 target 的所有事件（用于精确观察老化等时刻） */
-  runUntil(target: number, maxTicks = 100000): LogEvent[] {
+  runUntil(target: number, maxTicks = 1000000): LogEvent[] {
     const out: LogEvent[] = [];
     let guard = 0;
     while (guard++ < maxTicks) {
@@ -271,7 +298,25 @@ export class Engine {
   private handleArrival(f: InFlightFrame): void {
     const target = this.state.devices.find((d) => d.id === f.to.deviceId);
     if (!target) return;
+    // 无环转发：旧纪元数据到达一律丢弃（主机与交换机都适用）
+    const gate = this.protocol.dataGate(f.frame.epoch);
+    if (gate === 'stale') {
+      this.log('drop-epoch', `帧 #${f.frame.frameNo} 属于旧纪元 ${f.frame.epoch}，当前纪元 ${this.state.coordinator.epoch}，到达即丢弃`, {
+        deviceId: target.id,
+        port: f.to.port,
+        frameNo: f.frame.frameNo,
+      });
+      return;
+    }
     if (target.kind === 'host') {
+      if (gate === 'paused') {
+        this.log('drop-paused', `帧 #${f.frame.frameNo} 在协调屏障暂停期间到达主机，丢弃`, {
+          deviceId: target.id,
+          port: f.to.port,
+          frameNo: f.frame.frameNo,
+        });
+        return;
+      }
       const rt = this.state.hostRuntime[target.id];
       rt.received.push({ frame: f.frame, at: this.state.now, fromPort: f.to.port });
       this.log('deliver', `${target.name} 完整收到帧 #${f.frame.frameNo}（${f.frame.src} → ${f.frame.dst}，载荷 ${f.frame.payloadBytes}B）`, {
@@ -305,6 +350,25 @@ export class Engine {
       return;
     }
 
+    // 无环转发：屏障暂停期间的交换机新数据不转发（纪元正确但树尚未统一采用）
+    if (gate === 'paused') {
+      this.log('drop-paused', `帧 #${f.frame.frameNo} 在纪元 ${this.state.coordinator.epoch} 协调屏障未完成时到达 ${sw.name}，暂停期间不转发，丢弃`, {
+        deviceId: sw.id,
+        port: inPort,
+        frameNo: f.frame.frameNo,
+      });
+      this.hop({
+        frameNo: f.frame.frameNo,
+        copyId: f.copyId,
+        deviceId: sw.id,
+        inPort,
+        action: 'drop-paused',
+        outPorts: [],
+        note: '协调屏障未完成，暂停所有交换机的新数据转发',
+      });
+      return;
+    }
+
     // 预算为零即丢弃（教学字段，非标准以太帧字段）
     if (f.frame.budget <= 0) {
       this.log('drop-budget', `帧 #${f.frame.frameNo} 副本 ${f.copyId} 转发预算为 0，丢弃以终止环路洪泛`, {
@@ -331,16 +395,21 @@ export class Engine {
     let outPorts: number[];
     let action: LogKind;
     let note: string;
+    const protocolOn = this.protocol.enabled;
     if (isBroadcast(f.frame.dst)) {
       outPorts = this.connectedOtherPorts(sw, inPort);
       action = 'flood';
-      note = '广播帧：复制到所有其他已连接端口';
+      note = protocolOn
+        ? '广播帧：仅向当前数据树的树边复制（非树边阻塞）'
+        : '广播帧：复制到所有其他已连接端口';
     } else {
       const entry = rt.table.find((e) => e.mac === f.frame.dst);
       if (!entry) {
         outPorts = this.connectedOtherPorts(sw, inPort);
         action = 'flood';
-        note = `目的 ${f.frame.dst} 未知：洪泛到所有其他已连接端口`;
+        note = protocolOn
+          ? `目的 ${f.frame.dst} 未知：仅沿当前数据树的树边洪泛（非树边阻塞）`
+          : `目的 ${f.frame.dst} 未知：洪泛到所有其他已连接端口`;
       } else if (entry.port === inPort) {
         outPorts = [];
         action = 'drop-same-port';
@@ -349,6 +418,10 @@ export class Engine {
         outPorts = [];
         action = 'drop-nolink';
         note = `目的端口 ${entry.port} 链路未接通，丢弃`;
+      } else if (protocolOn && !this.protocol.allowsEgress(sw.id, entry.port)) {
+        outPorts = [];
+        action = 'drop-tree';
+        note = `目的端口 ${entry.port} 在当前数据树上不是树边（阻塞边），不承载用户数据，丢弃`;
       } else {
         outPorts = [entry.port];
         action = 'unicast';
@@ -356,7 +429,33 @@ export class Engine {
       }
     }
 
-    if (action === 'drop-same-port' || action === 'drop-nolink') {
+    // 无环转发：过滤掉所有非树边的交换机间出口
+    if (protocolOn && outPorts.length > 0) {
+      const blocked = outPorts.filter((p) => !this.protocol.allowsEgress(sw.id, p));
+      if (blocked.length > 0) {
+        outPorts = outPorts.filter((p) => this.protocol.allowsEgress(sw.id, p));
+        note += `；阻塞非树边端口 ${blocked.join(', ')}`;
+        if (outPorts.length === 0) {
+          this.log('drop-tree', `帧 #${f.frame.frameNo}：可用出口全为阻塞边（端口 ${blocked.join(', ')}），丢弃`, {
+            deviceId: sw.id,
+            port: inPort,
+            frameNo: f.frame.frameNo,
+          });
+          this.hop({
+            frameNo: f.frame.frameNo,
+            copyId: f.copyId,
+            deviceId: sw.id,
+            inPort,
+            action: 'drop-tree',
+            outPorts: [],
+            note,
+          });
+          return;
+        }
+      }
+    }
+
+    if (action === 'drop-same-port' || action === 'drop-nolink' || action === 'drop-tree') {
       this.log(action, note, { deviceId: sw.id, port: inPort, frameNo: f.frame.frameNo });
       this.hop({
         frameNo: f.frame.frameNo,

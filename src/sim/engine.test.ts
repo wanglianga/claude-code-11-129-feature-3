@@ -238,7 +238,7 @@ describe('场景⑥ 环路与转发预算', () => {
 
   it('目的学习项指向入口时按同口规则丢弃，不向来源回发', () => {
     const p = createProject('同口丢弃');
-    const s1 = makeSwitch('SW1', 400, 200, { portCount: 3, agingMs: 100000 });
+    const s1 = makeSwitch('SW1', 400, 200, 1, { portCount: 3, agingMs: 100000 });
     const h1 = makeHost('H1', 100, 120, 1);
     const h2 = makeHost('H2', 100, 280, 2);
     [s1, h1, h2].forEach((d) => addDevice(p, d));
@@ -391,7 +391,7 @@ describe('暂停/恢复：工程快照即全部运行态', () => {
 describe('同刻事件排序', () => {
   it('同一时刻到达按 帧号 → 设备号 → 端口号 处理，日志顺序稳定', () => {
     const p = createProject('排序测试');
-    const s = makeSwitch('SW', 400, 200, { portCount: 3, agingMs: 1000 });
+    const s = makeSwitch('SW', 400, 200, 1, { portCount: 3, agingMs: 1000 });
     const h1 = makeHost('H1', 100, 100, 1);
     const h2 = makeHost('H2', 100, 300, 2);
     [s, h1, h2].forEach((d) => addDevice(p, d));

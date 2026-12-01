@@ -1,5 +1,7 @@
 import { Engine } from './engine';
 import {
+  BridgeRuntime,
+  CoordinatorState,
   DeviceConfig,
   HostConfig,
   HostRuntime,
@@ -30,6 +32,51 @@ export function createHostRuntime(): HostRuntime {
   return { received: [], linkBusyUntil: 0 };
 }
 
+export function createBridgeRuntime(): BridgeRuntime {
+  return {
+    participating: false,
+    viewEpoch: 0,
+    activeEpoch: 0,
+    stableParent: null,
+    stableDistance: 0,
+    stableRoot: 0,
+    best: [],
+    ackedEpoch: 0,
+    stableRounds: 0,
+    reportedEpoch: 0,
+    heardFrom: [],
+    lastBestSig: '',
+  };
+}
+
+export function createCoordinatorState(): CoordinatorState {
+  return {
+    enabled: false,
+    mode: 'central',
+    ctrlDelayMs: 5,
+    epoch: 0,
+    epochStartedAt: 0,
+    proposed: null,
+    active: null,
+    acked: [],
+    paused: false,
+    pauseBeganAt: null,
+    totalPauseMs: 0,
+    lastResumeAt: null,
+    reports: [],
+    proposalSent: false,
+    reported: [],
+    reportedEdges: {},
+    discarded: 0,
+    ctrlSent: 0,
+    ctrlDelivered: 0,
+    nextTickAt: null,
+    nextCtrlId: 1,
+    mismatchRounds: 0,
+    staleTrees: 0,
+  };
+}
+
 export function createProject(name = '未命名工程'): Project {
   return {
     version: 1,
@@ -46,6 +93,10 @@ export function createProject(name = '未命名工程'): Project {
     logs: [],
     hops: [],
     sentFrames: [],
+    bridgeRuntime: {},
+    coordinator: createCoordinatorState(),
+    ctrlInFlight: [],
+    ctrlLog: [],
   };
 }
 
@@ -62,6 +113,7 @@ export function makeSwitch(
   name: string,
   x: number,
   y: number,
+  bridgeId: number,
   opts: Partial<Pick<SwitchConfig, 'portCount' | 'bufferCapacity' | 'queueModel' | 'agingMs'>> = {},
 ): SwitchConfig {
   return {
@@ -70,6 +122,7 @@ export function makeSwitch(
     name,
     x,
     y,
+    bridgeId,
     portCount: opts.portCount ?? 4,
     bufferCapacity: opts.bufferCapacity ?? 16,
     queueModel: opts.queueModel ?? 'per-port',
@@ -79,8 +132,10 @@ export function makeSwitch(
 
 export function addDevice(project: Project, device: DeviceConfig): void {
   project.devices.push(device);
-  if (device.kind === 'switch') project.switchRuntime[device.id] = createSwitchRuntime(device);
-  else project.hostRuntime[device.id] = createHostRuntime();
+  if (device.kind === 'switch') {
+    project.switchRuntime[device.id] = createSwitchRuntime(device);
+    project.bridgeRuntime[device.id] = createBridgeRuntime();
+  } else project.hostRuntime[device.id] = createHostRuntime();
 }
 
 export function removeDevice(project: Project, deviceId: string): void {
@@ -90,6 +145,7 @@ export function removeDevice(project: Project, deviceId: string): void {
   project.devices = project.devices.filter((d) => d.id !== deviceId);
   delete project.switchRuntime[deviceId];
   delete project.hostRuntime[deviceId];
+  delete project.bridgeRuntime[deviceId];
 }
 
 export function makeLink(
@@ -97,8 +153,9 @@ export function makeLink(
   b: { deviceId: string; port: number },
   rateBytesPerMs = 10,
   propagationMs = 1,
+  cost = 1,
 ): LinkConfig {
-  return { id: uid('l'), a, b, rateBytesPerMs, propagationMs, connected: true };
+  return { id: uid('l'), a, b, rateBytesPerMs, propagationMs, cost, connected: true };
 }
 
 export function addLink(project: Project, link: LinkConfig): string | null {
@@ -139,10 +196,22 @@ export function resetSimulation(project: Project): void {
   project.logs = [];
   project.hops = [];
   project.sentFrames = [];
+  project.ctrlInFlight = [];
+  project.ctrlLog = [];
+  const keepEnabled = project.coordinator.enabled;
+  const keepMode = project.coordinator.mode;
+  const keepDelay = project.coordinator.ctrlDelayMs;
+  project.coordinator = createCoordinatorState();
+  project.coordinator.enabled = keepEnabled;
+  project.coordinator.mode = keepMode;
+  project.coordinator.ctrlDelayMs = keepDelay;
   for (const d of project.devices) {
-    if (d.kind === 'switch') project.switchRuntime[d.id] = createSwitchRuntime(d);
-    else project.hostRuntime[d.id] = createHostRuntime();
+    if (d.kind === 'switch') {
+      project.switchRuntime[d.id] = createSwitchRuntime(d);
+      project.bridgeRuntime[d.id] = createBridgeRuntime();
+    } else project.hostRuntime[d.id] = createHostRuntime();
   }
+  // 未启用协议时无需初始化；启用时由调用方（store）在下一步触发首次收敛
 }
 
 export function engineOf(project: Project): Engine {

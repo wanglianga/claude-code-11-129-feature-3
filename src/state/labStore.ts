@@ -24,7 +24,7 @@ import {
   QueueModel,
   SwitchConfig,
 } from '../sim/types';
-import { macFromIndex, normalizeMac, validateLinkParams, validateTopology } from '../sim/validation';
+import { macFromIndex, normalizeMac, validateCost, validateLinkParams, validateTopology } from '../sim/validation';
 import {
   clearAutosave,
   deleteProject as dbDelete,
@@ -76,12 +76,15 @@ interface LabState {
   clickPort: (deviceId: string, port: number) => void;
   cancelLinkStart: () => void;
   toggleLinkConnected: (id: string) => void;
-  updateLink: (id: string, patch: Partial<Pick<LinkConfig, 'rateBytesPerMs' | 'propagationMs'>>) => void;
+  updateLink: (id: string, patch: Partial<Pick<LinkConfig, 'rateBytesPerMs' | 'propagationMs' | 'cost'>>) => void;
   updateHost: (id: string, patch: { name?: string; mac?: string }) => void;
   updateSwitch: (
     id: string,
-    patch: Partial<Pick<SwitchConfig, 'name' | 'portCount' | 'bufferCapacity' | 'agingMs' | 'queueModel'>>,
+    patch: Partial<Pick<SwitchConfig, 'name' | 'bridgeId' | 'portCount' | 'bufferCapacity' | 'agingMs' | 'queueModel'>>,
   ) => void;
+
+  /** 无环转发教学协议：启用/停用、切换方式、调整控制延迟 */
+  setProtocol: (patch: { enabled?: boolean; mode?: 'central' | 'distributed'; ctrlDelayMs?: number }) => void;
 
   sendFrame: (hostId: string, dst: string, payloadBytes: number, budget: number) => Frame | null;
   step: () => number;
@@ -130,13 +133,20 @@ export const useLab = create<LabState>((set, get) => {
     loadScenario: (id) => {
       const def = SCENARIOS.find((s) => s.id === id);
       if (!def) return;
+      const project = def.build();
+      if (def.protocol) {
+        const eng = engineOf(project);
+        eng.protocol.activate(def.protocol, project.coordinator.ctrlDelayMs);
+      }
       set({
-        project: def.build(),
+        project,
         selection: null,
         linkStart: null,
         running: false,
         trackedFrameNo: null,
-        notice: `已载入场景：${def.title}`,
+        notice: def.protocol
+          ? `已载入场景：${def.title}（已开启无环转发教学协议，${def.protocol === 'central' ? '集中' : '分布'}方式）`
+          : `已载入场景：${def.title}`,
         hostSeq: 4,
         switchSeq: 2,
       });
@@ -163,8 +173,12 @@ export const useLab = create<LabState>((set, get) => {
 
     addSwitchAt: (x, y) => {
       const n = get().switchSeq;
-      const s = makeSwitch(`SW${n}`, x, y);
-      addDevice(get().project, s);
+      const p = get().project;
+      // 桥编号取已有交换机最大编号 + 1，保证唯一可排序
+      const maxBridge = p.devices.reduce((m, d) => (d.kind === 'switch' ? Math.max(m, d.bridgeId) : m), 0);
+      const s = makeSwitch(`SW${n}`, x, y, maxBridge + 1);
+      addDevice(p, s);
+      if (p.coordinator.enabled) engineOf(p).protocol.topologyChanged(`新增交换机 ${s.name}`);
       bump({ switchSeq: n + 1, selection: { type: 'device', id: s.id }, tool: 'select' });
     },
 
@@ -184,12 +198,21 @@ export const useLab = create<LabState>((set, get) => {
     },
 
     removeDeviceById: (id) => {
+      const wasSwitch = get().project.devices.some((d) => d.id === id && d.kind === 'switch');
       removeDevice(get().project, id);
+      if (wasSwitch) engineOf(get().project).protocol.topologyChanged('删除交换机');
       bump({ selection: null });
     },
 
     removeLinkById: (id) => {
-      removeLink(get().project, id);
+      const p = get().project;
+      const link = p.links.find((l) => l.id === id);
+      const da = link && p.devices.find((d) => d.id === link.a.deviceId);
+      const db = link && p.devices.find((d) => d.id === link.b.deviceId);
+      removeLink(p, id);
+      if (link && da?.kind === 'switch' && db?.kind === 'switch') {
+        engineOf(p).protocol.topologyChanged('删除交换机间链路');
+      }
       bump({ selection: null });
     },
 
@@ -215,7 +238,12 @@ export const useLab = create<LabState>((set, get) => {
         set({ notice: topoErr, linkStart: null });
         return;
       }
-      bump({ linkStart: null, notice: '链路已建立，可在右侧检视器调整速率与传播延迟' });
+      const da = get().project.devices.find((d) => d.id === link.a.deviceId);
+      const db = get().project.devices.find((d) => d.id === link.b.deviceId);
+      if (da?.kind === 'switch' && db?.kind === 'switch') {
+        engineOf(get().project).protocol.topologyChanged('新增交换机间链路');
+      }
+      bump({ linkStart: null, notice: '链路已建立，可在右侧检视器调整速率、传播延迟与链路成本' });
     },
 
     cancelLinkStart: () => set({ linkStart: null }),
@@ -240,6 +268,20 @@ export const useLab = create<LabState>((set, get) => {
         if (err) return set({ notice: err });
         link.propagationMs = patch.propagationMs;
       }
+      if (patch.cost !== undefined) {
+        const err = validateCost(patch.cost);
+        if (err) return set({ notice: err });
+        const p = get().project;
+        const changed = link.cost !== patch.cost;
+        link.cost = patch.cost;
+        if (changed) {
+          const da = p.devices.find((d) => d.id === link.a.deviceId);
+          const db = p.devices.find((d) => d.id === link.b.deviceId);
+          if (da?.kind === 'switch' && db?.kind === 'switch') {
+            engineOf(p).protocol.topologyChanged('链路成本变化');
+          }
+        }
+      }
       bump();
     },
 
@@ -261,6 +303,19 @@ export const useLab = create<LabState>((set, get) => {
       const d = get().project.devices.find((v): v is Extract<DeviceConfig, { kind: 'switch' }> => v.id === id && v.kind === 'switch');
       if (!d) return;
       if (patch.name !== undefined) d.name = patch.name;
+      if (patch.bridgeId !== undefined) {
+        if (!Number.isInteger(patch.bridgeId) || patch.bridgeId <= 0)
+          return set({ notice: '桥编号必须为正整数' });
+        const dup = get().project.devices.some(
+          (v) => v.kind === 'switch' && v.id !== id && v.bridgeId === patch.bridgeId,
+        );
+        if (dup) return set({ notice: '桥编号与其他交换机冲突（必须唯一可排序）' });
+        const changed = d.bridgeId !== patch.bridgeId;
+        d.bridgeId = patch.bridgeId;
+        if (changed && get().project.coordinator.enabled) {
+          engineOf(get().project).protocol.topologyChanged('交换机桥编号变化');
+        }
+      }
       if (patch.queueModel !== undefined) d.queueModel = patch.queueModel as QueueModel;
       if (patch.bufferCapacity !== undefined) {
         if (!Number.isInteger(patch.bufferCapacity) || patch.bufferCapacity <= 0)
@@ -285,8 +340,40 @@ export const useLab = create<LabState>((set, get) => {
       bump();
     },
 
-    sendFrame: (hostId, dst, payloadBytes, budget) => {
-      const r = eng().sendFrame(hostId, dst, payloadBytes, budget);
+    setProtocol: (patch) => {
+      const p = get().project;
+      const eng = engineOf(p);
+      const c = p.coordinator;
+      if (patch.ctrlDelayMs !== undefined) {
+        if (!Number.isInteger(patch.ctrlDelayMs) || patch.ctrlDelayMs <= 0)
+          return set({ notice: '控制消息传播延迟必须为正整数毫秒' });
+        c.ctrlDelayMs = patch.ctrlDelayMs;
+      }
+      const wantEnabled = patch.enabled ?? c.enabled;
+      const mode = patch.mode ?? c.mode;
+      if (!wantEnabled) {
+        if (c.enabled) {
+          eng.protocol.deactivate();
+          bump({ running: false, notice: '已关闭无环转发协议，恢复普通学习型二层转发' });
+        } else {
+          bump();
+        }
+        return;
+      }
+      if (!c.enabled || patch.mode !== undefined || patch.ctrlDelayMs !== undefined) {
+        eng.protocol.activate(mode, c.ctrlDelayMs);
+        bump({
+          running: false,
+          notice: c.enabled && patch.mode !== undefined
+            ? `已切换为${mode === 'central' ? '集中' : '分布'}方式，进入新纪元并重新收敛`
+            : `无环转发教学协议已开启（${mode === 'central' ? '集中' : '分布'}方式），拓扑变化即进入新纪元`,
+        });
+      } else {
+        bump();
+      }
+    },
+
+    sendFrame: (hostId, dst, payloadBytes, budget) => {      const r = eng().sendFrame(hostId, dst, payloadBytes, budget);
       if (!r.ok) {
         set({ notice: r.error });
         return null;
@@ -323,6 +410,8 @@ export const useLab = create<LabState>((set, get) => {
 
     resetSim: () => {
       resetSimulation(get().project);
+      const p = get().project;
+      if (p.coordinator.enabled) engineOf(p).protocol.activate(p.coordinator.mode, p.coordinator.ctrlDelayMs);
       set({ running: false, trackedFrameNo: null, notice: '模拟运行态已清空，拓扑与参数保留' });
       bump();
     },

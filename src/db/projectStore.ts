@@ -1,6 +1,7 @@
 import { openDB, type IDBPDatabase } from 'idb';
 import { Project } from '../sim/types';
 import { validateTopology } from '../sim/validation';
+import { createBridgeRuntime, createCoordinatorState } from '../sim/project';
 
 /**
  * IndexedDB 工程仓库。
@@ -119,6 +120,58 @@ function migrate(raw: unknown): Project {
   p.nextFrameNo ??= 1;
   p.nextEventSeq ??= 1;
   p.nextCopyId ??= 1;
+  p.ctrlInFlight ??= [];
+  p.ctrlLog ??= [];
+  p.bridgeRuntime ??= {};
+  p.coordinator ??= createCoordinatorState();
+  const co = p.coordinator;
+  co.enabled ??= false;
+  co.mode ??= 'central';
+  co.ctrlDelayMs ??= 5;
+  co.epoch ??= 0;
+  co.epochStartedAt ??= 0;
+  co.proposed ??= null;
+  co.active ??= null;
+  co.acked ??= [];
+  co.paused ??= false;
+  co.pauseBeganAt ??= null;
+  co.totalPauseMs ??= 0;
+  co.lastResumeAt ??= null;
+  co.reports ??= [];
+  co.proposalSent ??= false;
+  co.reported ??= [];
+  co.reportedEdges ??= {};
+  co.discarded ??= 0;
+  co.ctrlSent ??= 0;
+  co.ctrlDelivered ??= 0;
+  co.nextTickAt ??= null;
+  co.nextCtrlId ??= 1;
+  co.mismatchRounds ??= 0;
+  co.staleTrees ??= 0;
+  // 旧工程无桥编号：按出现顺序补 unique 编号
+  let nextBridge = 1;
+  const usedBridges = new Set<number>();
+  for (const d of p.devices ?? []) {
+    if (d.kind === 'switch') {
+      if (typeof (d as { bridgeId?: number }).bridgeId !== 'number') (d as { bridgeId: number }).bridgeId = 0;
+    }
+  }
+  for (const d of p.devices ?? []) {
+    if (d.kind === 'switch' && usedBridges.has(d.bridgeId)) d.bridgeId = 0;
+    if (d.kind === 'switch' && d.bridgeId > 0) usedBridges.add(d.bridgeId);
+  }
+  for (const d of p.devices ?? []) {
+    if (d.kind === 'switch' && d.bridgeId === 0) {
+      while (usedBridges.has(nextBridge)) nextBridge++;
+      d.bridgeId = nextBridge;
+      usedBridges.add(nextBridge);
+    }
+  }
+  for (const l of p.links ?? []) {
+    if (typeof (l as { cost?: number }).cost !== 'number' || !Number.isInteger(l.cost) || l.cost <= 0) {
+      (l as { cost: number }).cost = 1;
+    }
+  }
   for (const h of Object.values(p.hostRuntime)) {
     h.received ??= [];
     h.linkBusyUntil ??= 0;
@@ -130,5 +183,25 @@ function migrate(raw: unknown): Project {
     s.transmitting ??= [];
     s.bufferUsed ??= 0;
   }
+  for (const d of p.devices ?? []) {
+    if (d.kind === 'switch') {
+      const br = p.bridgeRuntime![d.id] ?? createBridgeRuntime();
+      br.participating ??= false;
+      br.viewEpoch ??= 0;
+      br.activeEpoch ??= 0;
+      br.stableParent ??= null;
+      br.stableDistance ??= 0;
+      br.stableRoot ??= 0;
+      br.best ??= [];
+      br.ackedEpoch ??= 0;
+      br.stableRounds ??= 0;
+      br.reportedEpoch ??= 0;
+      br.heardFrom ??= [];
+      br.lastBestSig ??= '';
+      p.bridgeRuntime![d.id] = br;
+    }
+  }
+  for (const f of p.inFlight ?? []) f.frame.epoch ??= co.enabled ? co.epoch : 0;
+  for (const e of p.sentFrames ?? []) e.frame.epoch ??= co.enabled ? co.epoch : 0;
   return p as Project;
 }

@@ -3,7 +3,7 @@ import { useLab } from '../state/labStore';
 import { Engine } from '../sim/engine';
 
 /** 模拟控制条：时钟显示、单步、连续模拟、跳到静止、重置；自动保存现场 */
-export function SimBar() {
+export function SimBar({ treeOpen, onToggleTree }: { treeOpen: boolean; onToggleTree: () => void }) {
   const project = useLab((s) => s.project);
   const running = useLab((s) => s.running);
   const autoSave = useLab((s) => s.autoSave);
@@ -50,6 +50,7 @@ export function SimBar() {
   }, [project.now, project.logs.length, autoSave, persistAutosave]);
 
   const nextT = new Engine(project).nextEventTime();
+  const c = project.coordinator;
 
   return (
     <div className="simbar">
@@ -80,8 +81,16 @@ export function SimBar() {
         <button className="btn btn-danger" onClick={resetSim}>
           重置运行态
         </button>
+        <button className={`btn ${treeOpen ? 'btn-primary' : ''}`} onClick={onToggleTree}>
+          树状态面板 {treeOpen ? '▾' : '▸'}
+        </button>
       </div>
       <div className="sim-meta">
+        {c.enabled && (
+          <span className={c.paused ? 'warn-text' : 'ok-text'}>
+            纪元 {c.epoch} · {c.paused ? '屏障暂停中' : '数据树已采用'} ·{' '}
+          </span>
+        )}
         事件序号 {project.nextEventSeq - 1} · 在途 {project.inFlight.length} 帧 · 帧编号 {Math.max(0, project.nextFrameNo - 1)}
       </div>
     </div>

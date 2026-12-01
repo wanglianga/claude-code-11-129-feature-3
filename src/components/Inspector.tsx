@@ -99,10 +99,43 @@ function SwitchInspector({ sw }: { sw: SwitchConfig }) {
   const { updateSwitch, toggleLinkConnected } = useLab.getState();
   const project = useLab((s) => s.project);
   const rt = project.switchRuntime[sw.id];
+  const br = project.bridgeRuntime[sw.id];
+  const tree = project.coordinator.enabled ? project.coordinator.active : null;
+  const role = tree?.roles[sw.id];
+  const blockedPorts = new Set<number>();
+  if (project.coordinator.enabled) {
+    for (let p = 0; p < sw.portCount; p++) {
+      const link = project.links.find(
+        (l) => (l.a.deviceId === sw.id && l.a.port === p) || (l.b.deviceId === sw.id && l.b.port === p),
+      );
+      if (!link) continue;
+      const peerId = link.a.deviceId === sw.id ? link.b.deviceId : link.a.deviceId;
+      const peer = project.devices.find((d) => d.id === peerId);
+      if (peer?.kind !== 'switch') continue;
+      const isTreeEdge = tree?.edges.some(
+        (e) =>
+          (e.childId === sw.id && e.childPort === p) ||
+          (e.parentId === sw.id && e.parentPort === p) ||
+          (e.childId === peerId && e.childPort === (link.a.deviceId === sw.id ? link.b.port : link.a.port)) ||
+          (e.parentId === peerId && e.parentPort === (link.a.deviceId === sw.id ? link.b.port : link.a.port)),
+      );
+      const isParent = role?.parent?.port === p;
+      if (!isTreeEdge && !isParent) blockedPorts.add(p);
+    }
+  }
   return (
     <div className="inspector-body">
       <Field label="交换机名">
         <input className="input" defaultValue={sw.name} onBlur={(e) => updateSwitch(sw.id, { name: e.target.value })} />
+      </Field>
+      <Field label="桥编号（唯一可排序，越小越优先当根）">
+        <input
+          className="input"
+          type="number"
+          min={1}
+          defaultValue={sw.bridgeId}
+          onBlur={(e) => updateSwitch(sw.id, { bridgeId: Number(e.target.value) })}
+        />
       </Field>
       <div className="field-row">
         <Field label="端口数">
@@ -144,6 +177,29 @@ function SwitchInspector({ sw }: { sw: SwitchConfig }) {
           <option value="shared">共享 FIFO（单发送器，存在队头阻塞）</option>
         </select>
       </Field>
+
+      {project.coordinator.enabled && (
+        <>
+          <div className="section-title">无环转发协议角色</div>
+          <div className="overview-card">
+            <div>纪元 {project.coordinator.epoch} · {project.coordinator.paused ? '数据面暂停' : '数据树已采用'}</div>
+            {role ? (
+              <>
+                <div>分量根 {role.componentRoot} · 到根距离 {role.rootDistance}</div>
+                <div>{role.parent ? `父边：本地端口 ${role.parent.port} → ${project.devices.find((d) => d.id === role.parent!.parentId)?.name}` : '本分量的根（无父边）'}</div>
+              </>
+            ) : (
+              <div className="empty">当前数据树中无本机角色（可能尚未收敛）</div>
+            )}
+            {br && br.best.length > 0 && (
+              <div className="mono">
+                本地候选：{br.best.map((b) => `根${b.rootBridgeId}/距${b.distance}`).join('，')}
+              </div>
+            )}
+            {blockedPorts.size > 0 && <div className="warn-text">阻塞端口：{[...blockedPorts].join(', ')}（非树边，仅承载控制消息）</div>}
+          </div>
+        </>
+      )}
 
       <div className="section-title">MAC 学习表（{rt?.table.length ?? 0}）</div>
       <table className="mini-table">
@@ -237,6 +293,16 @@ function LinkInspector({ link }: { link: LinkConfig }) {
           step={1}
           defaultValue={link.propagationMs}
           onChange={(e) => updateLink(link.id, { propagationMs: Number(e.target.value) })}
+        />
+      </Field>
+      <Field label="链路成本（正整数，仅构树时使用）">
+        <input
+          className="input"
+          type="number"
+          min={1}
+          step={1}
+          defaultValue={link.cost}
+          onChange={(e) => updateLink(link.id, { cost: Number(e.target.value) })}
         />
       </Field>
       <div className="hint">

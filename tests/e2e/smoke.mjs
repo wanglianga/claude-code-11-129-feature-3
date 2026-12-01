@@ -7,7 +7,14 @@ const errors = [];
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const page = await chromium.launch({ headless: true }).then((b) => b.newPage({ baseURL: BASE }));
+const page = await chromium
+  .launch({
+    headless: true,
+    // 允许通过环境变量指定本机自备的 Chromium/headless-shell 可执行文件
+    ...(process.env.CHROMIUM_PATH ? { executablePath: process.env.CHROMIUM_PATH } : {}),
+    args: ['--no-sandbox', '--disable-gpu'],
+  })
+  .then((b) => b.newPage({ baseURL: BASE }));
 page.on('console', (m) => {
   if (m.type() === 'error') errors.push(`console.error: ${m.text()}`);
 });
@@ -173,6 +180,128 @@ await runIdle();
 s = await getState();
 if (recv(s, f2.id) !== 0) throw new Error('拔线：重插不应复活旧帧');
 
+// ---------- 无环转发：三角形集中方式 + 分布方式 ----------
+async function convergeAndCheckTree(mode) {
+  await loadScenario(mode === 'central' ? 'tree-central' : 'tree-dist');
+  s = await getState();
+  const c0 = s.project.coordinator;
+  if (!c0.enabled) throw new Error(`无环转发(${mode})：载入场景后应已启用协议`);
+  if (!c0.paused) throw new Error(`无环转发(${mode})：拓扑变化后应立即暂停数据转发`);
+  // 暂停期间不允许发新数据
+  const sw1 = sw(s, 'SW1');
+  const h1 = host(s, 'H1');
+  const blocked = await page.evaluate((id) => {
+    const r = window.__lab.getState().sendFrame(id, '02:00:00:00:00:99', 10, 8);
+    return r; // null 表示被拒绝
+  }, h1.id);
+  if (blocked !== null) throw new Error(`无环转发(${mode})：暂停期间新数据应被拒绝`);
+  await page.getByRole('button', { name: /跑到静止/ }).click();
+  await sleep(300);
+  s = await getState();
+  const c = s.project.coordinator;
+  if (c.paused) throw new Error(`无环转发(${mode})：跑到静止后屏障仍未完成`);
+  if (!c.active) throw new Error(`无环转发(${mode})：缺少已采用的数据树`);
+  const roles = Object.values(c.active.roles);
+  const byBridge = (b) => roles.find((r) => r.bridgeId === b);
+  if (byBridge(1).parent !== null) throw new Error(`无环转发(${mode})：编号 1 应为根`);
+  if (byBridge(2).parent?.parentId !== sw1.id) throw new Error(`无环转发(${mode})：2 应直连 1`);
+  if (byBridge(3).parent?.parentId !== sw1.id) throw new Error(`无环转发(${mode})：3 应直连 1`);
+  if (c.active.edges.length !== 2) throw new Error(`无环转发(${mode})：三角形应有 2 条树边`);
+  if (!(c.ctrlSent > 0) || !(c.ctrlDelivered > 0)) throw new Error(`无环转发(${mode})：缺少控制消息收发`);
+  if (!(c.totalPauseMs > 0)) throw new Error(`无环转发(${mode})：缺少暂停时长记录`);
+  const kindsNow = kinds(s);
+  if (!kindsNow.includes('tree-adopt') || !kindsNow.includes('resume')) throw new Error(`无环转发(${mode})：缺少采用/恢复日志`);
+
+  // 数据只走树边：H1→H3 到达，且阻塞边（SW2–SW3）不承载该数据
+  const h3 = host(s, 'H3');
+  const sw3 = sw(s, 'SW3');
+  await selectDevice(h1.id);
+  await page.locator('input[name="dst"]').fill(h3.mac);
+  await page.locator('input[name="bytes"]').fill('10');
+  await page.locator('input[name="budget"]').fill('8');
+  await page.getByRole('button', { name: '发送帧' }).click();
+  await sleep(50);
+  await runIdle();
+  s = await getState();
+  if (s.project.hostRuntime[h3.id].received.length < 1) throw new Error(`无环转发(${mode})：H1→H3 未送达`);
+  if (!(s.project.switchRuntime[sw3.id].table.length >= 1)) throw new Error(`无环转发(${mode})：SW3 未在树边学习`);
+
+  // 拔 1–3 线 → 新纪元，暂停；收敛后 3 改经 2
+  const l13 = s.project.links.find((l) => {
+    const a = s.project.devices.find((d) => d.id === l.a.deviceId);
+    const b = s.project.devices.find((d) => d.id === l.b.deviceId);
+    return a?.name === 'SW1' && b?.name === 'SW3' || a?.name === 'SW3' && b?.name === 'SW1';
+  });
+  const epochBefore = s.project.coordinator.epoch;
+  await action('toggleLinkConnected', l13.id);
+  s = await getState();
+  if (s.project.coordinator.epoch !== epochBefore + 1) throw new Error(`无环转发(${mode})：拔线应进入新纪元`);
+  if (!s.project.coordinator.paused) throw new Error(`无环转发(${mode})：拔线后应暂停`);
+  await page.getByRole('button', { name: /跑到静止/ }).click();
+  await sleep(300);
+  s = await getState();
+  const sw2 = sw(s, 'SW2');
+  const role3 = Object.values(s.project.coordinator.active.roles).find((r) => r.bridgeId === 3);
+  if (role3.parent?.parentId !== sw2.id) throw new Error(`无环转发(${mode})：拔 1–3 后 3 应改经 2`);
+
+  // 分区：再断 1–2，{2,3} 分量以 2 为根
+  const l12 = s.project.links.find((l) => {
+    const a = s.project.devices.find((d) => d.id === l.a.deviceId);
+    const b = s.project.devices.find((d) => d.id === l.b.deviceId);
+    return a?.name === 'SW1' && b?.name === 'SW2' || a?.name === 'SW2' && b?.name === 'SW1';
+  });
+  await action('toggleLinkConnected', l12.id);
+  await page.getByRole('button', { name: /跑到静止/ }).click();
+  await sleep(300);
+  s = await getState();
+  const r2 = Object.values(s.project.coordinator.active.roles).find((r) => r.bridgeId === 2);
+  const r3 = Object.values(s.project.coordinator.active.roles).find((r) => r.bridgeId === 3);
+  if (r2.parent !== null) throw new Error(`无环转发(${mode})：分区后 2 应成为其分量根`);
+  if (r3.parent?.parentId !== sw2.id) throw new Error(`无环转发(${mode})：分区后 3 应以 2 为父`);
+  if (r2.componentRoot !== 2 || r3.componentRoot !== 2) throw new Error(`无环转发(${mode})：分区后分量根应为 2`);
+}
+await convergeAndCheckTree('central');
+await convergeAndCheckTree('distributed');
+
+// ---------- 无环转发：UI 并排面板渲染 ----------
+await loadScenario('tree-central');
+await sleep(150);
+// 启用协议时面板会自动展开；若未展开则点按钮展开
+if ((await page.locator('.tree-panel').count()) === 0) {
+  await page.getByRole('button', { name: /树状态面板/ }).click();
+  await sleep(150);
+}
+if ((await page.locator('.tree-panel .tree-col').count()) !== 3) throw new Error('无环转发：应并排展示三列');
+await page.getByRole('button', { name: /跑到静止/ }).click();
+await sleep(300);
+if ((await page.locator('.tree-view-active').count()) < 1) throw new Error('无环转发：面板未展示当前数据树');
+if ((await page.locator('.tree-view-proposed').count()) < 1) throw new Error('无环转发：面板未展示待采用树');
+if ((await page.locator('.ctrl-log-row').count()) < 1) throw new Error('无环转发：未记录控制消息');
+if ((await page.locator('.tree-meta').innerText()).includes('累计暂停') === false) throw new Error('无环转发：未显示暂停时长');
+
+// ---------- 无环转发：暂停中刷新恢复不提前解除屏障 ----------
+await loadScenario('tree-dist');
+await action('setProtocol', { ctrlDelayMs: 15 });
+s = await getState();
+await page.getByRole('button', { name: /单步/ }).click();
+await sleep(100);
+s = await getState();
+if (!s.project.coordinator.paused) throw new Error('无环转发：单步后应仍处于暂停');
+await sleep(700); // 等待自动保存写入
+await page.reload();
+await page.waitForFunction(() => window.__lab !== undefined);
+await sleep(300);
+s = await getState();
+if (!s.project.coordinator.enabled) throw new Error('无环转发：刷新后协议应仍启用');
+if (!s.project.coordinator.paused) throw new Error('无环转发：恢复后不得提前解除屏障');
+const stillBlocked = await page.evaluate((id) => window.__lab.getState().sendFrame(id, '02:00:00:00:00:99', 10, 8), host(s, 'H1').id);
+if (stillBlocked !== null) throw new Error('无环转发：恢复后屏障未完成前仍应拒绝新数据');
+await page.getByRole('button', { name: /跑到静止/ }).click();
+await sleep(400);
+s = await getState();
+if (s.project.coordinator.paused) throw new Error('无环转发：恢复后继续收敛应能完成屏障');
+if (!s.project.coordinator.active) throw new Error('无环转发：恢复后应能采用数据树');
+
 // ---------- IndexedDB 工程恢复 ----------
 await loadScenario('flood');
 s = await getState();
@@ -190,5 +319,5 @@ if (after.project.now !== snapshot.now || after.project.logs.length !== snapshot
 }
 
 if (errors.length) throw new Error('浏览器控制台错误：\n' + errors.join('\n'));
-console.log('SMOKE OK：六场景 + 队头阻塞对照 + 拔线 + IndexedDB 恢复全部通过，无控制台错误');
+console.log('SMOKE OK：六基础场景 + 队头阻塞 + 拔线 + IndexedDB 恢复 + 无环转发(集中/分布/并排面板/暂停恢复) 全部通过，无控制台错误');
 await page.context().browser().close();
